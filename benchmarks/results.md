@@ -5,6 +5,10 @@ Times are individual observations, not statistical estimates. No files were
 deployed. The two sites share the same Attila article layout. The originals
 in content/images were left intact.
 
+All measurements used version 0.1.0. Version 0.2.0 also handles absolute and
+relative image URLs and always adds the full width, so its derivative counts,
+sizes and times can differ.
+
 ## Encoder selection
 
 Run `uv run python benchmarks/compare.py /path/to/main-blog/content`.

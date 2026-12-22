@@ -2,31 +2,38 @@
 
 import hashlib
 import logging
-from collections.abc import Set
+from collections import Counter
+from collections.abc import Callable, Set
 from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatchcase
+from functools import cache
 from io import BytesIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from threading import Lock
 from time import perf_counter
 from typing import Final, Literal, TypedDict
 
 from PIL import ExifTags, Image, ImageOps, features
 from PIL import __version__ as PILLOW_VERSION
 
-from pelican.plugins.image_optimizer.settings import (
+from .settings import (
     EXTENSIONS,
     IMAGE_DIRECTORY,
     JPEG,
     MPO,
     PNG,
+    CachePath,
     Format,
     OptimizerConfig,
+    validate,
 )
 
 log = logging.getLogger(__name__)
-CACHE_VERSION: Final = 2
+CACHE_VERSION: Final = 3
 DIGEST_SIZE: Final = hashlib.sha256().digest_size
+# Signature (8), IHDR length and type (8), width and height (8) come first.
+PNG_BIT_DEPTH_OFFSET: Final = 24
 
 
 class ImageResult(TypedDict):
@@ -39,20 +46,56 @@ class ImageResult(TypedDict):
 
 
 Results = dict[str, ImageResult]
-Metric = Literal["original", "fallback", "extra", "hits", "misses"]
-METRICS: Final[tuple[Metric, ...]] = ("original", "fallback", "extra", "hits", "misses")
+Skipped = Literal["excluded", "failed", "not from content"]
 
 
-def write(path: Path, data: bytes) -> None:
+def write_atomic(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, delete=False) as f:
         tmp = Path(f.name)
-        f.write(data)
     try:
+        tmp.write_bytes(data)
         tmp.chmod(0o644)
         tmp.replace(path)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def write_if_changed(path: Path, data: bytes) -> None:
+    if path.read_bytes() != data:
+        write_atomic(path, data)
+
+
+class RenditionCache:
+    """Checksummed encoder output. A broken cache costs time, never results."""
+
+    def __init__(self, directory: CachePath) -> None:
+        self.directory = Path(directory) if directory else None
+        self.lock = Lock()
+        self.warned = False
+
+    def load(self, key: str) -> bytes | None:
+        if not self.directory:
+            return None
+        try:
+            saved = (self.directory / key[:2] / key).read_bytes()
+        except OSError:
+            return None
+        digest, data = saved[:DIGEST_SIZE], saved[DIGEST_SIZE:]
+        return data if hashlib.sha256(data).digest() == digest else None
+
+    def store(self, key: str, data: bytes) -> None:
+        if not self.directory:
+            return
+        try:
+            write_atomic(
+                self.directory / key[:2] / key, hashlib.sha256(data).digest() + data
+            )
+        except OSError as error:
+            with self.lock:
+                if not self.warned:
+                    log.warning("Cannot write image cache: %s", error)
+                self.warned = True
 
 
 def resolve_options(name: str, config: OptimizerConfig) -> OptimizerConfig | None:
@@ -64,8 +107,76 @@ def resolve_options(name: str, config: OptimizerConfig) -> OptimizerConfig | Non
     return config
 
 
-def process(
-    src: Path, dst: Path, config: OptimizerConfig, responsive: bool
+def get_oriented_size(image: Image.Image) -> tuple[int, int]:
+    return (
+        (image.height, image.width)
+        if image.getexif().get(ExifTags.Base.Orientation) in (5, 6, 7, 8)
+        else image.size
+    )
+
+
+def get_supported_format(image: Image.Image, raw: bytes) -> str | None:
+    if image.format in (JPEG, MPO):
+        return JPEG if image.mode in ("RGB", "L") else None
+    if (
+        image.format == PNG
+        and image.mode in ("RGB", "RGBA", "L", "LA", "P")
+        and raw[PNG_BIT_DEPTH_OFFSET] == 8
+        and not getattr(image, "is_animated", False)
+    ):
+        return PNG
+    return None
+
+
+def get_cache_key(
+    digest: str, kind: str, limit: int | None, quality: int | None
+) -> str:
+    spec = (
+        CACHE_VERSION,
+        digest,
+        PILLOW_VERSION,
+        features.version("jpg"),
+        features.version(Format.WEBP.value),
+        features.version(Format.AVIF.value) if kind == Format.AVIF.name else None,
+        kind,
+        limit,
+        quality,
+    )
+    return hashlib.sha256(repr(spec).encode()).hexdigest()
+
+
+def encode_png(photo: Image.Image) -> bytes:
+    buf = BytesIO()
+    photo.save(buf, PNG, optimize=True, icc_profile=photo.info.get("icc_profile"))
+    return buf.getvalue()
+
+
+def encode_photo(photo: Image.Image, kind: str, limit: int, quality: int) -> bytes:
+    """Limit the long edge of a JPEG, but the width of a responsive derivative."""
+    options: dict[str, object] = {
+        "quality": quality,
+        "icc_profile": photo.info.get("icc_profile"),
+    }
+    if kind == JPEG:
+        photo = photo.copy()
+        photo.thumbnail((limit, limit), Image.Resampling.LANCZOS)
+        options |= {"optimize": True, "comment": b""}
+    elif limit < photo.width:
+        height = max(1, round(photo.height * limit / photo.width))
+        photo = photo.resize((limit, height), Image.Resampling.LANCZOS)
+    if kind == Format.AVIF.name:
+        options["max_threads"] = 1
+    buf = BytesIO()
+    photo.save(buf, kind, **options)
+    return buf.getvalue()
+
+
+def process_image(
+    src: Path,
+    dst: Path,
+    config: OptimizerConfig,
+    renditions: RenditionCache,
+    responsive: bool,
 ) -> ImageResult:
     raw = src.read_bytes()
     result = ImageResult(
@@ -73,100 +184,57 @@ def process(
     )
     if len(raw) < config["min_bytes"]:
         return result
-    cache = config["cache_dir"]
     digest = hashlib.sha256(raw).hexdigest()
+    derivatives: dict[Path, bytes] = {}
     with Image.open(BytesIO(raw)) as original:
-        fmt = JPEG if original.format == MPO else original.format
-        if (
-            fmt not in (PNG, JPEG)
-            or (fmt == JPEG and not config["jpeg"])
-            or (fmt == PNG and not config["png"])
-            or (fmt == PNG and getattr(original, "is_animated", False))
-        ):
+        fmt = get_supported_format(original, raw)
+        if not fmt or not (config["jpeg"] if fmt == JPEG else config["png"]):
             return result
-        if fmt == PNG and (
-            original.mode not in ("RGB", "RGBA", "L", "LA", "P") or raw[24] != 8
-        ):
-            return result
-        if fmt == JPEG and original.mode not in ("RGB", "L"):
-            return result
-        photo: Image.Image | None = None
 
-        def encode(kind: str, limit: int | None, quality: int | None) -> bytes:
-            nonlocal photo
-            spec = (
-                CACHE_VERSION,
-                digest,
-                PILLOW_VERSION,
-                features.version("jpg"),
-                features.version(Format.WEBP.value),
-                features.version(Format.AVIF.value)
-                if kind == Format.AVIF.name
-                else None,
+        @cache
+        def load_photo() -> Image.Image:
+            return ImageOps.exif_transpose(original)
+
+        def cached(
+            kind: str,
+            limit: int | None,
+            quality: int | None,
+            encode: Callable[[], bytes],
+        ) -> bytes:
+            """Return an empty result when encoding does not beat the original."""
+            key = get_cache_key(digest, kind, limit, quality)
+            data = renditions.load(key)
+            if data is not None:
+                result["hits"] += 1
+                return data
+            result["misses"] += 1
+            data = encode()
+            if len(data) >= len(raw):
+                data = b""
+            renditions.store(key, data)
+            return data
+
+        def cached_photo(kind: str, limit: int, quality: int) -> bytes:
+            return cached(
                 kind,
                 limit,
                 quality,
+                lambda: encode_photo(load_photo(), kind, limit, quality),
             )
-            key = hashlib.sha256(repr(spec).encode()).hexdigest()
-            path = Path(cache) / key[:2] / key if cache else None
-            if path and path.is_file():
-                saved = path.read_bytes()
-                if (
-                    len(saved) >= DIGEST_SIZE
-                    and hashlib.sha256(saved[DIGEST_SIZE:]).digest()
-                    == saved[:DIGEST_SIZE]
-                ):
-                    result["hits"] += 1
-                    return saved[DIGEST_SIZE:]
-            result["misses"] += 1
-            if photo is None:
-                photo = ImageOps.exif_transpose(original)
-            image = photo
-            kwargs: dict[str, object] = {"icc_profile": image.info.get("icc_profile")}
-            if kind == PNG:
-                kwargs["optimize"] = True
-            else:
-                assert limit is not None and quality is not None
-                if kind == JPEG:
-                    image = photo.copy()
-                    image.thumbnail((limit, limit), Image.Resampling.LANCZOS)
-                    kwargs["optimize"] = True
-                elif limit < photo.width:
-                    image = photo.resize(
-                        (limit, max(1, round(photo.height * limit / photo.width))),
-                        Image.Resampling.LANCZOS,
-                    )
-                kwargs["quality"] = quality
-                if kind == Format.AVIF.name and not features.check(Format.AVIF.value):
-                    raise ValueError("AVIF encoder unavailable")
-                if kind == Format.AVIF.name:
-                    kwargs["max_threads"] = 1
-            buf = BytesIO()
-            image.save(buf, kind, **kwargs)
-            data = buf.getvalue()
-            if len(data) >= len(raw):
-                data = b""
-            if path:
-                write(path, hashlib.sha256(data).digest() + data)
-            return data
 
         size = config["max_size"]
-        fallback = (
-            encode(
-                fmt,
-                size if fmt == JPEG else None,
-                config["jpeg_quality"] if fmt == JPEG else None,
-            )
-            or raw
-        )
-        if fallback != raw or dst.read_bytes() != raw:
-            write(dst, fallback)
+        if fmt == PNG:
+            fallback = cached(PNG, None, None, lambda: encode_png(load_photo())) or raw
+        else:
+            fallback = cached_photo(JPEG, size, config["jpeg_quality"]) or raw
         result["fallback"] = len(fallback)
         if fmt == JPEG and responsive:
             with Image.open(BytesIO(fallback)) as final:
                 w, h = get_oriented_size(final)
             maximum = min(w, max(1, round(w * size / max(w, h))))
-            widths = {min(maximum, n) for n in config["widths"]}
+            # Without the full width, large screens would get a smaller image
+            # from srcset than from the fallback.
+            widths = {maximum, *(n for n in config["widths"] if n < maximum)}
             for value in config["formats"]:
                 kind = Format(value)
                 quality = (
@@ -176,67 +244,101 @@ def process(
                 )
                 variants: dict[int, str] = {}
                 for width in sorted(widths, reverse=True):
-                    data = encode(kind.name, width, quality)
-                    if not data or len(data) >= len(fallback):
+                    name = f"{dst.name}.{width}.{kind}"
+                    data = cached_photo(kind.name, width, quality)
+                    if (
+                        not data
+                        or len(data) >= len(fallback)
+                        or src.with_name(name).exists()
+                    ):
                         if not variants:
                             break
                         continue
-                    name = f"{dst.name}.{width}.{kind}"
-                    if src.with_name(name).exists():
-                        continue
-                    write(dst.with_name(name), data)
+                    derivatives[dst.with_name(name)] = data
                     result["extra"] += len(data)
                     variants[width] = name
                 if variants:
                     result["sources"][kind] = variants
+    try:
+        for path, data in derivatives.items():
+            write_atomic(path, data)
+        write_if_changed(dst, fallback)
+    except OSError:
+        for path in derivatives:
+            path.unlink(missing_ok=True)
+        raise
     return result
 
 
-def get_oriented_size(image: Image.Image) -> tuple[int, int]:
-    return (
-        (image.height, image.width)
-        if image.getexif().get(ExifTags.Base.Orientation) in (5, 6, 7, 8)
-        else image.size
+def print_stats(outcomes: dict[str, ImageResult | Skipped], seconds: float) -> None:
+    counts: Counter[str] = Counter()
+    totals: Counter[str] = Counter()
+    for outcome in outcomes.values():
+        if isinstance(outcome, str):
+            counts[outcome] += 1
+            continue
+        smaller = outcome["fallback"] < outcome["original"] or outcome["sources"]
+        counts["optimized" if smaller else "unchanged"] += 1
+        for name, value in outcome.items():
+            if isinstance(value, int):
+                totals[name] += value
+    statuses = ("optimized", "unchanged", "excluded", "not from content", "failed")
+    print(
+        f"Image optimizer: {len(outcomes)} files "
+        f"({', '.join(f'{counts[status]} {status}' for status in statuses)}); "
+        f"{totals['original']} bytes in, {totals['fallback']} bytes out, "
+        f"{totals['extra']} bytes of derivatives; "
+        f"{totals['hits']} cache hits, {totals['misses']} misses; {seconds:.2f} s"
     )
+
+
+def check_avif_encoder(config: OptimizerConfig) -> None:
+    formats = {"IMAGE_OPTIMIZER['formats']": config["formats"]}
+    for pattern, overrides in config["overrides"].items():
+        label = f"IMAGE_OPTIMIZER['overrides'][{pattern!r}]['formats']"
+        formats[label] = overrides.get("formats", ())
+    names = [name for name, values in formats.items() if Format.AVIF in values]
+    if names and not features.check(Format.AVIF.value):
+        raise ValueError(
+            "This Pillow installation has no AVIF encoder. "
+            f"Remove 'avif' from {', '.join(names)}, or install Pillow with AVIF support"
+        )
 
 
 def optimize(
     source: Path, output: Path, config: OptimizerConfig, referenced: Set[str]
 ) -> Results:
     start = perf_counter()
+    validate(config)
+    check_avif_encoder(config)
     if (
         output == source
         or output.is_relative_to(source)
         or source.is_relative_to(output)
     ):
         raise ValueError("Separate Pelican output from the source tree")
-    if not set(config["formats"]) <= set(Format):
-        raise ValueError(f"Expected one of {', '.join(Format)}")
-    if min([config["max_size"], *config["widths"]]) < 1:
-        raise ValueError("Image dimensions must be positive")
+    renditions = RenditionCache(config["cache_dir"])
 
-    def process_file(dst: Path) -> tuple[str, ImageResult | None]:
+    def process_output_file(dst: Path) -> tuple[str, ImageResult | Skipped]:
         name = dst.relative_to(output).as_posix()
         src = source / name
         opts = resolve_options(name, config)
+        if not opts:
+            return name, "excluded"
         if (
-            not opts
-            or not src.is_file()
+            not src.is_file()
             or not src.resolve().is_relative_to(source)
             or not dst.resolve().is_relative_to(output)
         ):
-            return name, None
+            return name, "not from content"
         try:
-            return name, process(src, dst, opts, name in referenced)
-        except (
-            OSError,
-            ValueError,
-            SyntaxError,
-            Image.DecompressionBombError,
-        ) as error:
-            log.warning("Keeping original %s: %s", name, error)
-            write(dst, src.read_bytes())
-            return name, None
+            return name, process_image(src, dst, opts, renditions, name in referenced)
+        except Exception as error:  # One bad photo must not stop the build.
+            log.warning(
+                "Keeping original %s: %s: %s", name, type(error).__name__, error
+            )
+            write_if_changed(dst, src.read_bytes())
+            return name, "failed"
 
     files = [
         p
@@ -244,10 +346,7 @@ def optimize(
         if p.suffix.lower() in EXTENSIONS and p.is_file()
     ]
     with ThreadPoolExecutor(max_workers=config["workers"]) as pool:
-        results = {k: v for k, v in pool.map(process_file, files) if v}
-    totals = {k: sum(r[k] for r in results.values()) for k in METRICS}
+        outcomes = dict(pool.map(process_output_file, files))
     if config["stats"]:
-        print(
-            f"Image optimizer: {len(results)}/{len(files)} files, {totals}, {perf_counter() - start:.2f}s"
-        )
-    return results
+        print_stats(outcomes, perf_counter() - start)
+    return {k: v for k, v in outcomes.items() if not isinstance(v, str)}
