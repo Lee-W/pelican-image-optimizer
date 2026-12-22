@@ -1,0 +1,24 @@
+[project]
+name = "pelican-image-optimizer"
+version = "0.1.0"
+description = "Optimize Pelican static images and add responsive article markup"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["pelican>=4.12", "beautifulsoup4>=4.12", "pillow>=11.3"]
+
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "pelican.plugins.image_optimizer"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.12"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
