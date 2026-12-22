@@ -1,16 +1,36 @@
+from dataclasses import dataclass
+from pathlib import Path
 from shutil import copytree
-from types import SimpleNamespace
+from typing import Unpack
 
 import pytest
 from bs4 import BeautifulSoup
 from PIL import Image
 
-from pelican.plugins.image_optimizer import finalize, local
-from pelican.plugins.image_optimizer.optimizer import DEFAULTS, optimize
+from pelican.plugins.image_optimizer import SiteSettings, finalize, get_local_path
+from pelican.plugins.image_optimizer.optimizer import (
+    ImageResult,
+    optimize,
+    resolve_options,
+)
+from pelican.plugins.image_optimizer.settings import (
+    DEFAULTS,
+    ImageOverrides,
+    OptimizerConfig,
+    OptimizerSettings,
+)
+
+
+@dataclass
+class FakeApp:
+    settings: SiteSettings
+
+
+Fixture = tuple[Path, Path, FakeApp]
 
 
 @pytest.fixture
-def site(tmp_path):
+def site(tmp_path: Path) -> Fixture:
     src = tmp_path / "content"
     root = tmp_path / "output"
     (src / "images").mkdir(parents=True)
@@ -26,27 +46,28 @@ def site(tmp_path):
     ).write_text("""<article><img src="/images/test%20one.jpg?x=2" loading="eager" alt="test">
     <img src="/images/test.png"><img src="/images/test.png" data-no-optimize>
     <img src="https://other/images/test.png"><picture><img src="/images/test%20one.jpg"></picture></article>""")
-    settings = dict(
+    settings = SiteSettings(
         PATH=str(src),
         OUTPUT_PATH=str(root),
         STATIC_PATHS=["images"],
-        IMAGE_OPTIMIZER=dict(
+        IMAGE_OPTIMIZER=OptimizerSettings(
             enabled=True,
             max_size=800,
             widths=[320, 640, 1280],
             cache_dir=str(tmp_path / "cache"),
         ),
     )
-    return src, root, SimpleNamespace(settings=settings)
+    return src, root, FakeApp(settings)
 
 
-def test_full(site):
+def test_full(site: Fixture) -> None:
     src, root, app = site
     original = (src / "images/test one.jpg").read_bytes()
     finalize(app)
     page = root / "index.html"
     soup = BeautifulSoup(page.read_text(), "html.parser")
     assert (src / "images/test one.jpg").read_bytes() == original
+    assert soup.img is not None and soup.source is not None
     assert soup.img["loading"] == "eager"
     assert soup.img["alt"] == "test"
     assert soup.img["width"] == "800" and soup.img["height"] == "600"
@@ -67,14 +88,17 @@ def test_full(site):
     assert all(p.read_bytes() == data for p, data in before.items())
 
 
-def test_cache(site):
+def test_cache(site: Fixture) -> None:
     src, root, app = site
     name = "images/test one.jpg"
 
-    def run(**opts):
-        return optimize(
-            src, root, DEFAULTS | app.settings["IMAGE_OPTIMIZER"] | opts, {name}
-        )[name]
+    def run(**opts: Unpack[ImageOverrides]) -> ImageResult:
+        config: OptimizerConfig = {
+            **DEFAULTS,
+            **app.settings["IMAGE_OPTIMIZER"],
+            **opts,
+        }
+        return optimize(src, root, config, {name})[name]
 
     assert run()["misses"] == 4
     assert run()["hits"] == 4
@@ -86,7 +110,7 @@ def test_cache(site):
     assert run(cache_dir=None)["hits"] == 0
 
 
-def test_local(site):
+def test_local(site: Fixture) -> None:
     src, root, app = site
     app.settings["IMAGE_OPTIMIZER"]["enabled"] = False
     finalize(app)
@@ -97,13 +121,13 @@ def test_local(site):
     assert 'width="1200"' in (root / "index.html").read_text()
 
 
-def test_exclusions(site):
+def test_exclusions(site: Fixture) -> None:
     src, root, app = site
     for base in (root, src):
         (base / "images/bad.jpg").write_bytes(b"x" * 40000)
         (base / "images/anim.png").write_bytes(b"bad")
     app.settings["IMAGE_OPTIMIZER"].update(
-        exclude=["images/test*.jpg"], overrides={"images/*.png": {"png": False}}
+        {"exclude": ["images/test*.jpg"], "overrides": {"images/*.png": {"png": False}}}
     )
     finalize(app)
     for p in (src / "images").iterdir():
@@ -119,11 +143,11 @@ def test_exclusions(site):
         "https://other/images/x.jpg",
     ],
 )
-def test_paths(value):
-    assert local(value) is None
+def test_paths(value: str) -> None:
+    assert get_local_path(value) is None
 
 
-def test_animated_and_small(site):
+def test_animated_and_small(site: Fixture) -> None:
     src, root, app = site
     path = src / "images/frames.png"
     Image.new("RGB", (150, 200), "blue").save(
@@ -144,7 +168,7 @@ def test_animated_and_small(site):
         ).read_bytes()
 
 
-def test_pelican_signal(site):
+def test_pelican_signal(site: Fixture) -> None:
     from pelican.settings import read_settings
 
     from pelican import Pelican
@@ -164,3 +188,18 @@ def test_pelican_signal(site):
     assert (root / "images/test one.jpg").stat().st_size < (
         src / "images/test one.jpg"
     ).stat().st_size
+
+
+def test_resolve_options() -> None:
+    config: OptimizerConfig = {
+        **DEFAULTS,
+        "exclude": ["images/original/*"],
+        "overrides": {
+            "images/*": {"jpeg_quality": 91},
+            "images/preview/*": {"jpeg_quality": 72},
+        },
+    }
+    assert resolve_options("images/original/a.jpg", config) is None
+    resolved = resolve_options("images/preview/a.jpg", config)
+    assert resolved is not None and resolved["jpeg_quality"] == 72
+    assert config["jpeg_quality"] == DEFAULTS["jpeg_quality"]

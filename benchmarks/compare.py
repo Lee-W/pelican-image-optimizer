@@ -5,7 +5,13 @@ import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from pelican.plugins.image_optimizer.optimizer import DEFAULTS, optimize
+from pelican.plugins.image_optimizer.optimizer import optimize
+from pelican.plugins.image_optimizer.settings import (
+    DEFAULTS,
+    Format,
+    FormatName,
+    OptimizerConfig,
+)
 
 parser = argparse.ArgumentParser()
 parser.add_argument("content", type=Path)
@@ -34,23 +40,25 @@ with TemporaryDirectory() as work:
         names.add(name)
     extra = name
     names.remove(extra)
-    for label, formats, workers in (
+    cases: tuple[tuple[str, list[FormatName], int], ...] = (
         ("JPEG", [], 1),
-        ("WebP", ["webp"], 1),
-        ("AVIF", ["avif"], 1),
-        ("parallel", ["webp"], 4),
-        ("warm", ["webp"], 4),
-        ("incremental", ["webp"], 4),
-    ):
+        ("WebP", [Format.WEBP], 1),
+        ("AVIF", [Format.AVIF], 1),
+        ("parallel", [Format.WEBP], 4),
+        ("warm", [Format.WEBP], 4),
+        ("incremental", [Format.WEBP], 4),
+    )
+    for label, formats, workers in cases:
         if label == "incremental":
             names.add(extra)
         for n in names:
             (target / n).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / n, target / n)
         print(label, flush=True)
-        opts = DEFAULTS | dict(
-            formats=formats,
-            workers=workers,
-            cache_dir=source.parent / "cache" if workers > 1 else None,
-        )
+        opts: OptimizerConfig = {
+            **DEFAULTS,
+            "formats": formats,
+            "workers": workers,
+            "cache_dir": source.parent / "cache" if workers > 1 else None,
+        }
         optimize(source, target, opts, names)

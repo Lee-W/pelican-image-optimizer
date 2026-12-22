@@ -1,0 +1,3 @@
+from collections.abc import Mapping
+
+def read_settings(*, override: Mapping[str, object]) -> Mapping[str, object]: ...

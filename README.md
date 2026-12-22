@@ -63,7 +63,7 @@ original name. Keep a clean output directory when changing settings.
 
 ## Development
 
-- Run `uv run pytest`, `uv run ruff check`, and `uv run ruff format --check`.
+- Run `uv run mypy`, `uv run pytest`, `uv run ruff check`, and `uv run ruff format --check`.
 - Run `uv run python benchmarks/compare.py /path/to/blog/content` for a
   content-based sample of JPEG, WebP, AVIF, serial, parallel, warm and
   incremental runs. Use at least eleven JPEGs over 500 KB. Sizes are bytes.

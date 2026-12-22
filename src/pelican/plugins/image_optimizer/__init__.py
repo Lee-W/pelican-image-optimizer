@@ -2,17 +2,51 @@
 
 import re
 from pathlib import Path
+from typing import Final, NotRequired, Protocol, TypedDict
 from urllib.parse import quote, unquote, urlsplit
 
 from bs4 import BeautifulSoup
 from PIL import Image
 
 from pelican import signals
+from pelican.plugins.image_optimizer.optimizer import (
+    Results,
+    get_oriented_size,
+    optimize,
+    resolve_options,
+)
+from pelican.plugins.image_optimizer.settings import (
+    ARTICLE_SELECTOR,
+    DEFAULTS,
+    IMAGE_DIRECTORY,
+    OptimizerConfig,
+    OptimizerSettings,
+)
 
-from .optimizer import DEFAULTS, optimize, options, oriented_size
+UTF8: Final = "utf-8"
+SIZES: Final = "sizes"
+SRCSET: Final = "srcset"
+PICTURE: Final = "picture"
+DECODING: Final = "decoding"
+LOADING: Final = "loading"
+IMAGE_PREFIX: Final = f"/{IMAGE_DIRECTORY}/"
+SKIP_ATTRIBUTE: Final = "data-no-optimize"
+IMG_SOURCE: Final = re.compile(r"""<img\b[^>]*?\ssrc=["']([^"']+)""", re.IGNORECASE)
 
 
-def local(src):
+class SiteSettings(TypedDict):
+    PATH: str
+    OUTPUT_PATH: str
+    STATIC_PATHS: list[str]
+    IMAGE_OPTIMIZER: NotRequired[OptimizerSettings]
+
+
+class Site(Protocol):
+    @property
+    def settings(self) -> SiteSettings: ...
+
+
+def get_local_path(src: str) -> str | None:
     try:
         parts = urlsplit(src)
     except ValueError:
@@ -21,7 +55,7 @@ def local(src):
     if (
         parts.scheme
         or parts.netloc
-        or not parts.path.startswith("/images/")
+        or not parts.path.startswith(IMAGE_PREFIX)
         or ".." in Path(name).parts
         or "\x00" in name
     ):
@@ -29,31 +63,29 @@ def local(src):
     return name
 
 
-def markup(page, root, config, results):
-    html = page.read_text(encoding="utf-8")
+def update_markup(
+    page: Path, root: Path, config: OptimizerConfig, results: Results
+) -> None:
+    html = page.read_text(encoding=UTF8)
     if "<img" not in html or (
-        config["selector"] == ".post-content img"
+        config["selector"] == ARTICLE_SELECTOR
         and not re.search(r"""class=["'][^"']*\bpost-content\b""", html)
     ):
         return
     soup = BeautifulSoup(html, "html.parser")
     changed = False
     for img in soup.select(config["selector"]):
-        name = local(img.get("src", ""))
-        if img.has_attr("data-no-optimize"):
+        name = get_local_path(str(img.get("src", "")))
+        if img.has_attr(SKIP_ATTRIBUTE):
             continue
-        opts = options(name, config) if name else config
+        opts = resolve_options(name, config) if name else config
         if not opts:
             continue
-        if (
-            opts["lazy"]
-            and not img.get("loading")
-            and img.get("fetchpriority") != "high"
-        ):
-            img["loading"] = "lazy"
+        if opts["lazy"] and not img.get(LOADING) and img.get("fetchpriority") != "high":
+            img[LOADING] = "lazy"
             changed = True
-        if opts["decoding"] and not img.get("decoding"):
-            img["decoding"] = "async"
+        if opts["decoding"] and not img.get(DECODING):
+            img[DECODING] = "async"
             changed = True
         if not name:
             continue
@@ -63,15 +95,15 @@ def markup(page, root, config, results):
         if opts["dimensions"] and not (img.get("width") or img.get("height")):
             try:
                 with Image.open(path) as image:
-                    w, h = oriented_size(image)
+                    w, h = get_oriented_size(image)
                 img["width"], img["height"] = str(w), str(h)
                 changed = True
             except (OSError, Image.DecompressionBombError):
                 pass
-        sources = results.get(name, {}).get("sources")
-        if not sources or img.find_parent("picture") or img.has_attr("srcset"):
+        sources = results[name]["sources"] if name in results else None
+        if not sources or img.find_parent(PICTURE) or img.has_attr(SRCSET):
             continue
-        picture = soup.new_tag("picture")
+        picture = soup.new_tag(PICTURE)
         img.wrap(picture)
         for kind, variants in sources.items():
             srcset = ", ".join(
@@ -83,21 +115,24 @@ def markup(page, root, config, results):
                     "source",
                     attrs={
                         "type": "image/" + kind,
-                        "srcset": srcset,
-                        "sizes": img.get("sizes", opts["sizes"]),
+                        SRCSET: srcset,
+                        SIZES: str(img.get(SIZES) or opts["sizes"]),
                     },
                 )
             )
         changed = True
     if changed:
-        page.write_text(str(soup), encoding="utf-8")
+        page.write_text(str(soup), encoding=UTF8)
 
 
-def finalize(pelican):
+def finalize(pelican: Site) -> None:
     settings = pelican.settings
-    if "images" not in settings["STATIC_PATHS"]:
+    if IMAGE_DIRECTORY not in settings["STATIC_PATHS"]:
         return
-    config = DEFAULTS | settings.get("IMAGE_OPTIMIZER", {})
+    config: OptimizerConfig = {
+        **DEFAULTS,
+        **settings.get("IMAGE_OPTIMIZER", OptimizerSettings()),
+    }
     root = Path(settings["OUTPUT_PATH"]).resolve()
     source = Path(settings["PATH"]).resolve()
     pages = (
@@ -109,20 +144,18 @@ def finalize(pelican):
         if config["markup"]
         else []
     )
-    results = {}
+    results: Results = {}
     if config["enabled"]:
-        referenced = set()
+        referenced: set[str] = set()
         for page in pages:
-            html = page.read_text(encoding="utf-8")
-            for src in re.findall(
-                r"""<img\b[^>]*?\ssrc=["']([^"']+)""", html, re.IGNORECASE
-            ):
-                if name := local(src):
+            html = page.read_text(encoding=UTF8)
+            for src in IMG_SOURCE.findall(html):
+                if name := get_local_path(src):
                     referenced.add(name)
         results = optimize(source, root, config, referenced)
     for page in pages:
-        markup(page, root, config, results)
+        update_markup(page, root, config, results)
 
 
-def register():
+def register() -> None:
     signals.finalized.connect(finalize)
