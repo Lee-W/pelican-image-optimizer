@@ -1,0 +1,53 @@
+name: New pull request received
+
+on: [pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - name: Check out
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Install the latest version of uv
+        uses: astral-sh/setup-uv@v10.3.2
+        with:
+          enable-cache: true
+          version: "latest"
+
+      - name: Install Python
+        run: |
+          uv python install ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: |
+          uv sync --locked --no-sources --python ${{ matrix.python-version }}
+
+      - name: Run pre-commit hooks
+        run: |
+          uv run --locked --python ${{ matrix.python-version }} poe ci
+          git diff --exit-code
+
+  lowest-dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v10.3.2
+      - run: uv run --isolated --no-dev --group test --resolution lowest-direct --python 3.11 pytest
+
+  wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v10.3.2
+      - run: uv build
+      - run: uv run --isolated --no-project --with dist/*.whl python -c "import pelican.plugins.image_optimizer"

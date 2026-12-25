@@ -1,0 +1,36 @@
+name: main branch updated
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  bump-version:
+    if: "!startsWith(github.event.head_commit.message, 'bump:')"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    name: "Bump version and create changelog with commitizen"
+    steps:
+      - name: Check out
+        uses: actions/checkout@v6
+        with:
+          token: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Create bump and changelog
+        id: cz
+        uses: commitizen-tools/commitizen-action@0.27.1
+        with:
+          github_token: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+          branch: main
+
+      - name: Release
+        if: steps.cz.outputs.version != ''
+        uses: ncipollo/release-action@v1.21.0
+        with:
+          tag: ${{ steps.cz.outputs.version }}
+          skipIfReleaseExists: true
+          token: ${{ secrets.PERSONAL_ACCESS_TOKEN }}

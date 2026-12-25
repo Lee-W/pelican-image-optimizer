@@ -7,7 +7,8 @@ Add responsive images to existing Pelican articles without changing Markdown.
 Use either way of loading the plugin. In both cases publish `content/images`
 through STATIC_PATHS.
 
-- Install the package with `uv add /path/to/pelican-image-optimizer`, or build
+- After the first PyPI release, install with `uv add pelican-image-optimizer`.
+  For a local checkout, use `uv add /path/to/pelican-image-optimizer`, or build
   a wheel with `uv build --wheel` and install it with `uv add path/to/file.whl`.
   Add `"pelican.plugins.image_optimizer"` to PLUGINS.
 - Keep the wheel in the site's repository without installing it. Pelican,
@@ -128,8 +129,19 @@ original name. Keep a clean output directory when changing settings.
 
 ## Development
 
-- Run `uv run mypy`, `uv run pytest`, `uv run ruff check`, and `uv run ruff format --check`.
+- Run `uv run poe ci` for the pull request checks, or `uv run poe test` for tests only.
 - Run `uv run python benchmarks/compare.py /path/to/blog/content` for a
   content-based sample of JPEG, WebP, AVIF, serial, parallel, warm and
   incremental runs. Use at least eleven JPEGs over 500 KB. Sizes are bytes.
 - See [local benchmark notes](benchmarks/results.md) for the integration run.
+
+## Releases
+
+Before the first release, configure the repository secret `PERSONAL_ACCESS_TOKEN`
+for the version commit, tag and GitHub release. Register a pending trusted
+publisher on PyPI for `pelican-image-optimizer` with owner `Lee-W`, repository
+`pelican-image-optimizer`, workflow `publish-to-pypi.yaml` and no environment.
+
+On pushes to `main`, Commitizen uses conventional commits to update the version,
+lockfile and changelog. A version tag such as `0.3.0` triggers the PyPI workflow,
+which checks the locked dependencies and builds the wheel and source distribution.
