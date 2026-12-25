@@ -1,6 +1,6 @@
 [project]
 name = "pelican-image-optimizer"
-version = "0.2.0"
+version = "0.3.0"
 description = "Optimize Pelican static images and add responsive article markup"
 readme = "README.md"
 authors = [{ name = "Wei Lee", email = "weilee.rx@gmail.com" }]
